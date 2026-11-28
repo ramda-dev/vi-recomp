@@ -2678,7 +2678,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -2720,7 +2720,12 @@ impl State {
             let desc = unsafe { host.GetDesc() };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
-        let image = entry(ResourceType::Uav, if role == Role::Resolve { LIGHT } else { RADIANCE });
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+        };
+        let image = entry(ResourceType::Uav, at);
         let depth = match (role, image) {
             // Where the title binds only the stencil at that place, the depth is another view it
             // reads: of a depth target the size of the image.
@@ -2734,24 +2739,34 @@ impl State {
                             && (desc.Width, desc.Height) == (of.Width, of.Height)
                     })
             }),
-            (Role::Resolve, None) => None,
-            (Role::Radiance, _) => image,
+            _ => None,
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        // Only the resolve reads the depth.
+        let Some((of, image)) = image.filter(|_| role != Role::Resolve || depth.is_some()) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
-        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT. The air's light is a volume.)
         let format = if role == Role::Resolve { 42 } else { 26 };
+        let dimension = if role == Role::Air {
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        } else {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        };
         if of.Format.0 != format
-            || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || (seen.Width, seen.Height) != (of.Width, of.Height)
+            || of.Dimension != dimension
+            || depth.is_some_and(|(seen, _)| (seen.Width, seen.Height) != (of.Width, of.Height))
         {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
-        let size = [of.Width as u32, of.Height];
-        crate::ambient::after(list, role, &Views { image, depth, size })
+        let views = Views {
+            image,
+            depth: depth.map(|(_, depth)| depth),
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+        };
+        crate::ambient::after(list, role, &views)
     }
 
     /// What a draw or dispatch runs, for the device-removed report

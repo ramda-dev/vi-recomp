@@ -32,6 +32,10 @@
 //!
 //! `LEONIDA_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
+//! The air of a room is lit by the same probes: without rays they hold the sky's light indoors
+//! too, a veil over the room. `LEONIDA_AMBIENT_AIR=<multiple>` bounds what the air scatters by
+//! that multiple of the light around ([`air`]).
+//!
 //! Which of the title's programs these are is not in this code: the user
 //! names them at run time ([`programs`]; sanchaton's way of naming them).
 
@@ -50,6 +54,9 @@ pub(crate) enum Role {
     Resolve,
     /// Keeps the light visible surfaces send out.
     Radiance,
+    /// The last to add the lamps' light to what the air scatters (a volume, summed up along the
+    /// view after it).
+    Air,
 }
 
 /// How a program is named in `LEONIDA_AMBIENT_PROGRAMS`.
@@ -70,6 +77,7 @@ fn parse_programs(set: &str) -> Vec<(Role, Named)> {
                 let role = match role.trim().to_ascii_lowercase().as_str() {
                     "resolve" => Role::Resolve,
                     "radiance" => Role::Radiance,
+                    "air" => Role::Air,
                     _ => return None,
                 };
                 let name = name.trim();
@@ -85,8 +93,9 @@ fn parse_programs(set: &str) -> Vec<(Role, Named)> {
             if parsed.is_none() {
                 // Not the entry itself: it may hold a name from the title.
                 tracing::warn!(
-                    "LEONIDA_AMBIENT_PROGRAMS left an entry out: it expects resolve: or \
-                     radiance: and a 16-digit shader hash or a name of 8 characters or more"
+                    "LEONIDA_AMBIENT_PROGRAMS left an entry out: it expects resolve:, \
+                     radiance: or air: and a 16-digit shader hash or a name of 8 characters or \
+                     more"
                 );
             }
             parsed
@@ -96,8 +105,9 @@ fn parse_programs(set: &str) -> Vec<(Role, Named)> {
 
 /// `LEONIDA_AMBIENT_PROGRAMS=<role>:<program>,...`: the title's programs the
 /// stand-in follows. A role is `resolve` (the program that resolves the
-/// diffuse light of the screen probes) or `radiance` (the one that keeps the
-/// light visible surfaces send out, for the title's screen traces). A program
+/// diffuse light of the screen probes), `radiance` (the one that keeps the
+/// light visible surfaces send out, for the title's screen traces) or `air`
+/// (the last one that adds the lamps' light to what the air scatters). A program
 /// is its 16-digit shader hash as the "first bind" lines print it, or a name
 /// its container holds. A role may be named more than once (variants).
 fn programs() -> &'static [(Role, Named)] {
@@ -140,6 +150,8 @@ pub(crate) fn role(hash: &str, container: &[u8]) -> Option<Role> {
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+/// Where the air's program writes the light the air scatters.
+pub(crate) const AIR: (u8, u32) = (1, 32);
 
 /// Whether a shader view (its D3D12 description as 32-bit words) reads only the stencil of a
 /// depth: a 2D view of a plane past the first, or a format that reads only the stencil. Such a
@@ -183,6 +195,20 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 
+/// A finite number above 0, or nothing.
+fn positive(set: &str) -> Option<f32> {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0)
+}
+
+/// The most the air scatters, as a multiple of the light around
+/// (`LEONIDA_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+fn air() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        positive(&std::env::var("LEONIDA_AMBIENT_AIR").unwrap_or_default()).unwrap_or(0.0)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -208,7 +234,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float unused0; float unused1;
+    float follow; float most; float air; float unused1;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -294,6 +320,32 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+#endif
+
+#ifdef AIR
+RWTexture3D<float3> scattered : register(u0);
+// No more than `air` times the light around: near the eye that of the room as
+// the last seconds showed it, far off that of the surface seen that way
+// (towards a window the air outside may be as bright as the sky).
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void veil(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY);
+    uint2 q = min(uint2(g), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 around = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float far = float(at.z) / float(d);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(around, LUMA), far);
+    float3 c = scattered[at];
+    // A NaN or infinity in the air is summed along every view ray through it:
+    // black or white patches floating in the room.
+    if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0; return; }
+    float has = dot(c, LUMA);
+    if (has > cap) scattered[at] = c * (cap / max(has, 1e-6));
 }
 #endif
 
@@ -401,6 +453,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    air: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -437,6 +490,7 @@ fn make(
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let air = pipeline("AIR", s!("veil"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -445,6 +499,7 @@ fn make(
         place,
         gather,
         raise,
+        air,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -478,10 +533,12 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
-    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The size of the light's image.
+    /// The scene's depth, for [`Role::Resolve`] only (the others' images are unordered views,
+    /// which the table of shader views must not name).
+    pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The size of the image, and its slices (the air's volume; 1 for the others).
     pub(crate) size: [u32; 2],
+    pub(crate) slices: u32,
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -497,7 +554,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Set::Estimate(level) => (level, 0.0f32),
         Set::Constant(level) => (0.0, level),
     };
-    if role == Role::Resolve && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    // The resolve's estimate and the air's bound need a frame's light kept first.
+    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if (role == Role::Air && (constant > 0.0 || air() == 0.0))
+        || (role == Role::Resolve && views.depth.is_none())
+    {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -526,6 +589,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
+    words[10] = air().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -534,32 +598,32 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if let Some(depth) = views.depth {
+            l.SetComputeRootDescriptorTable(1, depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y| {
+        let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
-            l.Dispatch(x, y, 1);
+            l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let [w, h] = views.size;
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9);
-                run(&pass.mean, 1, 1);
+                run(&pass.keep, 8, 9, 1);
+                run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9);
-                    run(&pass.gather, 20, 45);
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
                 }
-                run(
-                    &pass.raise,
-                    views.size[0].div_ceil(8),
-                    views.size[1].div_ceil(8),
-                );
+                run(&pass.raise, w.div_ceil(8), h.div_ceil(8), 1);
             }
+            Role::Air => run(&pass.air, w.div_ceil(8), h.div_ceil(8), views.slices.div_ceil(2)),
         }
     }
     true
@@ -580,15 +644,24 @@ mod tests {
     }
 
     #[test]
+    fn multiples_are_positive_numbers() {
+        assert_eq!(positive(" 1.5 "), Some(1.5));
+        for not in ["", "0", "-1", "nan", "inf", "off"] {
+            assert_eq!(positive(not), None, "{not}");
+        }
+    }
+
+    #[test]
     fn programs_by_hash_or_name() {
         let set = parse_programs(
             "resolve:0123456789ABCDEF; radiance:Program_Radiance, air:fedcba9876543210,\
              resolve:short, sky:0011223344556677, nothing",
         );
-        assert_eq!(set.len(), 2);
+        assert_eq!(set.len(), 3);
         assert_eq!(set[0], (Role::Resolve, Named::Hash("0123456789abcdef".to_owned())));
         assert_eq!(role_in(&set, "0123456789abcdef", b""), Some(Role::Resolve));
-        assert_eq!(role_in(&set, "fedcba9876543210", b""), None);
+        assert_eq!(role_in(&set, "fedcba9876543210", b""), Some(Role::Air));
+        assert_eq!(role_in(&set, "0011223344556677", b""), None);
         let other = "ffffffffffffffff";
         assert_eq!(role_in(&set, other, b"..Program_Radiance_1.."), Some(Role::Radiance));
         assert_eq!(role_in(&set, other, b"..Program_Radiant.."), None);
